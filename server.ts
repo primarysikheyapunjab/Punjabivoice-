@@ -20,11 +20,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 
-function getAiClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured on the server.');
-  }
+function buildGenAiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
@@ -34,6 +30,79 @@ function getAiClient(): GoogleGenAI {
       },
     },
   });
+}
+
+function isQuotaExhaustedError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return (
+    raw.includes('429') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    /quota|rate\s*limit/i.test(raw)
+  );
+}
+
+async function runWithDynamicKeys<T>(
+  req: express.Request,
+  res: express.Response,
+  task: (ai: GoogleGenAI, keyIndex: number) => Promise<T>
+): Promise<T> {
+  let userKeys: string[] = [];
+  const rawHeader = req.header('x-gemini-api-keys');
+  if (rawHeader) {
+    try {
+      const parsed = JSON.parse(rawHeader);
+      if (Array.isArray(parsed)) {
+        userKeys = parsed
+          .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+          .map((k) => k.trim());
+      }
+    } catch {
+      // ignore malformed header
+    }
+  }
+
+  // Fallback to server environment key when user key list is empty
+  if (userKeys.length === 0) {
+    const envKey = process.env.GEMINI_API_KEY?.trim();
+    if (!envKey) {
+      throw new Error('No Gemini API Key configured. Click "API Keys" at the top to add your keys.');
+    }
+    return task(buildGenAiClient(envKey), 0);
+  }
+
+  const totalKeys = userKeys.length;
+  const rawStart = Number(req.header('x-gemini-active-index') ?? '0');
+  let activeIndex = Number.isFinite(rawStart)
+    ? ((Math.floor(rawStart) % totalKeys) + totalKeys) % totalKeys
+    : 0;
+
+  let attemptedCount = 0;
+  let lastError: unknown;
+
+  while (attemptedCount < totalKeys) {
+    const currentKey = userKeys[activeIndex];
+    try {
+      const result = await task(buildGenAiClient(currentKey), activeIndex);
+      res.setHeader('X-Gemini-Active-Index', String(activeIndex));
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (isQuotaExhaustedError(err)) {
+        attemptedCount += 1;
+        activeIndex = (activeIndex + 1) % totalKeys;
+        res.setHeader('X-Gemini-Active-Index', String(activeIndex));
+        if (attemptedCount < totalKeys) {
+          continue;
+        }
+        throw new Error(
+          `All ${totalKeys} configured API keys have reached their quota limit. Please try again shortly.`
+        );
+      }
+      throw err;
+    }
+  }
+
+  throw lastError ?? new Error('All available API keys failed.');
 }
 
 function extractPcmPayload(buf: Uint8Array): Uint8Array {
@@ -224,9 +293,6 @@ function splitScriptForTts(
   const normalized = text.replace(/\r\n/g, '\n').trim();
   if (!normalized) return [];
 
-  // Split ONLY at the transition into the Words for Practice section (not per-word)
-  // to stay well within Gemini TTS per-minute request quotas while still applying
-  // slow pacing and a clean 1.3s studio silence gap before practice words.
   const match = PRACTICE_SECTION_SPLIT_RE.exec(normalized);
   const sections: Array<{ raw: string; isPractice: boolean }> = [];
 
@@ -278,7 +344,6 @@ async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
       return await fn();
     } catch (err) {
       lastErr = err;
-      // Never retry Free Tier daily quota exhaustion — fail fast so fallback runs immediately
       if (attempt < maxAttempts && isRetryableTransientError(err)) {
         const suggestedMs = parseRetryDelayMs(err);
         const fallbackDelay = (isRateLimitError(err) ? 2500 : 900) * Math.pow(2, attempt - 1);
@@ -309,7 +374,7 @@ function ensurePreviewCacheDir(): void {
   try {
     fs.mkdirSync(PREVIEW_CACHE_DIR, { recursive: true });
   } catch {
-    // Non-fatal: fall back to memory cache only
+    // Non-fatal
   }
 }
 
@@ -331,7 +396,7 @@ function readPreviewFromCache(cacheKey: string): Buffer | null {
       }
     }
   } catch {
-    // ignore disk read issues
+    // ignore
   }
   return null;
 }
@@ -346,7 +411,7 @@ function writePreviewToCache(cacheKey: string, wavBuffer: Buffer): void {
     ensurePreviewCacheDir();
     fs.writeFileSync(getPreviewDiskPath(cacheKey), wavBuffer);
   } catch {
-    // non-fatal disk write error
+    // non-fatal
   }
 }
 
@@ -367,9 +432,6 @@ async function startServer() {
     res.json({ ok: true, service: 'bolivoice-studio' });
   });
 
-  // Fast cached voice preview for Teacher / Student / Single voice auditioning.
-  // Strictly uses gemini-3.8-flash-lite-tts (never falls back to flagship 10/day flash-tts)
-  // with canonical memory + disk caching and serialized request coalescing.
   app.post('/api/tts/preview', async (req, res) => {
     try {
       const { voiceName, role } = req.body as {
@@ -412,43 +474,44 @@ async function startServer() {
           const hitWhileQueued = readPreviewFromCache(cacheKey);
           if (hitWhileQueued) return hitWhileQueued;
 
-          const ai = getAiClient();
-          const response = await withRetry(
-            () =>
-              ai.models.generateContent({
-                model: 'gemini-3.8-flash-lite-tts',
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
-                      {
-                        text: sampleText,
-                        speechMetadata: { style: styleDirective },
+          return runWithDynamicKeys(req, res, async (ai) => {
+            const response = await withRetry(
+              () =>
+                ai.models.generateContent({
+                  model: 'gemini-3.8-flash-lite-tts',
+                  contents: [
+                    {
+                      role: 'user',
+                      parts: [
+                        {
+                          text: sampleText,
+                          speechMetadata: { style: styleDirective },
+                        },
+                      ],
+                    },
+                  ],
+                  config: {
+                    responseModalities: ['AUDIO'],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: selectedVoice },
                       },
-                    ],
-                  },
-                ],
-                config: {
-                  responseModalities: ['AUDIO'],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: selectedVoice },
                     },
                   },
-                },
-              }),
-            2
-          );
+                }),
+              2
+            );
 
-          const base64Audio =
-            response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-          if (!base64Audio) {
-            throw new Error('Could not generate voice preview. Please try again.');
-          }
+            const base64Audio =
+              response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (!base64Audio) {
+              throw new Error('Could not generate voice preview. Please try again.');
+            }
 
-          const wavBuffer = Buffer.from(base64Audio, 'base64');
-          writePreviewToCache(cacheKey, wavBuffer);
-          return wavBuffer;
+            const wavBuffer = Buffer.from(base64Audio, 'base64');
+            writePreviewToCache(cacheKey, wavBuffer);
+            return wavBuffer;
+          });
         }).finally(() => {
           IN_FLIGHT_PREVIEWS.delete(cacheKey);
         });
@@ -495,7 +558,6 @@ async function startServer() {
           ? stylePrompt.trim()
           : 'Energetic, warm, deeply expressive native Punjabi human speaker with natural emotion and lively intonation.';
 
-      const ai = getAiClient();
       const chunks = splitScriptForTts(cleanedText, 1400);
       const wavSegments: Array<{ wav: Uint8Array; gapBeforeMs: number }> = [];
 
@@ -505,60 +567,59 @@ async function startServer() {
           ? `${baseStyle} ${SLOW_PRACTICE_WORDS_DIRECTION} ${GURMUKHI_MATRA_FIDELITY_NOTE}`
           : `${baseStyle} ${GURMUKHI_MATRA_FIDELITY_NOTE}`;
 
-        const synthesizeChunk = (targetModel: string) => {
-          const textForModel =
-            targetModel === 'gemini-3.8-flash-lite-tts'
-              ? sanitizeScriptForLiteTts(chunk.text) || chunk.text
-              : chunk.text;
-          return withRetry(
-            () =>
-              ai.models.generateContent({
-                model: targetModel,
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
-                      {
-                        text: textForModel,
-                        speechMetadata: {
-                          style: chunkStyle,
+        const response = await runWithDynamicKeys(req, res, async (ai) => {
+          const synthesizeChunk = (targetModel: string) => {
+            const textForModel =
+              targetModel === 'gemini-3.8-flash-lite-tts'
+                ? sanitizeScriptForLiteTts(chunk.text) || chunk.text
+                : chunk.text;
+            return withRetry(
+              () =>
+                ai.models.generateContent({
+                  model: targetModel,
+                  contents: [
+                    {
+                      role: 'user',
+                      parts: [
+                        {
+                          text: textForModel,
+                          speechMetadata: {
+                            style: chunkStyle,
+                          },
                         },
+                      ],
+                    },
+                  ],
+                  config: {
+                    responseModalities: ['AUDIO'],
+                    speechConfig: {
+                      voiceConfig: {
+                        prebuiltVoiceConfig: { voiceName: selectedVoice },
                       },
-                    ],
-                  },
-                ],
-                config: {
-                  responseModalities: ['AUDIO'],
-                  speechConfig: {
-                    voiceConfig: {
-                      prebuiltVoiceConfig: { voiceName: selectedVoice },
                     },
                   },
-                },
-              }),
-            2
-          );
-        };
+                }),
+              2
+            );
+          };
 
-        let response;
-        const preferFlagship =
-          model === 'gemini-3.8-flash-tts' &&
-          modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts');
+          const preferFlagship =
+            model === 'gemini-3.8-flash-tts' &&
+            modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts');
 
-        if (preferFlagship) {
-          try {
-            response = await synthesizeChunk('gemini-3.8-flash-tts');
-          } catch (primaryErr) {
-            if (shouldFallbackToAlternateModel(primaryErr)) {
-              modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
-              response = await synthesizeChunk('gemini-3.8-flash-lite-tts');
-            } else {
+          if (preferFlagship) {
+            try {
+              return await synthesizeChunk('gemini-3.8-flash-tts');
+            } catch (primaryErr) {
+              if (shouldFallbackToAlternateModel(primaryErr)) {
+                modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
+                return await synthesizeChunk('gemini-3.8-flash-lite-tts');
+              }
               throw primaryErr;
             }
           }
-        } else {
-          response = await synthesizeChunk('gemini-3.8-flash-lite-tts');
-        }
+          return await synthesizeChunk('gemini-3.8-flash-lite-tts');
+        });
 
         const base64Audio =
           response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
@@ -639,8 +700,6 @@ async function startServer() {
         'Bright, curious young Punjabi student with natural excitement'
       );
 
-      // Annotate turns with Words-for-Practice awareness and batch cleanly so long scripts
-      // never rush or truncate and every practice word gets a calm acoustic silence gap.
       interface AnnotatedTurn {
         speakerSlot: 'A' | 'B';
         text: string;
@@ -673,9 +732,6 @@ async function startServer() {
         gapBeforeMs: number;
       }
 
-      // Keep normal dialogues in 1 single API call (splitting ONLY if very long > 4200 chars)
-      // to respect Gemini TTS RPM limits, while applying per-turn slow pacing and pause cues
-      // directly on every Words for Practice turn.
       const totalChars = annotatedTurns.reduce((sum, t) => sum + t.text.length, 0);
       const batches: TurnBatch[] = [];
 
@@ -718,11 +774,11 @@ async function startServer() {
         flushBatch();
       }
 
-      const ai = getAiClient();
       const wavSegments: Array<{ wav: Uint8Array; gapBeforeMs: number }> = [];
       let usedModelHeader = 'gemini-3.8-flash-tts';
 
       const synthesizeSingleSpeakerBlockWithLite = async (
+        ai: GoogleGenAI,
         blockTurns: AnnotatedTurn[],
         gapBeforeMs: number
       ) => {
@@ -781,176 +837,174 @@ async function startServer() {
         const batchSlots = new Set(batch.turns.map((t) => t.speakerSlot));
         const hasBothSpeakers = batchSlots.size >= 2;
 
-        if (hasBothSpeakers) {
-          let synthesizedByFlagship = false;
+        await runWithDynamicKeys(req, res, async (ai) => {
+          if (hasBothSpeakers) {
+            let synthesizedByFlagship = false;
 
-          if (modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts')) {
-            const parts = batch.turns.map((turn) => {
-              const isA = turn.speakerSlot === 'A';
-              const speakerId = isA ? 'SpeakerA' : 'SpeakerB';
-              const speakerStyle = isA ? styleA : styleB;
-              const turnEmotion = turn.emotionNote
-                ? ` Express this specific line with emotion/tone: ${turn.emotionNote}.`
-                : '';
-              const practicePace = turn.isPracticeWord
-                ? ` ${SLOW_PRACTICE_WORDS_DIRECTION}`
-                : '';
+            if (modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts')) {
+              const parts = batch.turns.map((turn) => {
+                const isA = turn.speakerSlot === 'A';
+                const speakerId = isA ? 'SpeakerA' : 'SpeakerB';
+                const speakerStyle = isA ? styleA : styleB;
+                const turnEmotion = turn.emotionNote
+                  ? ` Express this specific line with emotion/tone: ${turn.emotionNote}.`
+                  : '';
+                const practicePace = turn.isPracticeWord
+                  ? ` ${SLOW_PRACTICE_WORDS_DIRECTION}`
+                  : '';
 
-              return {
-                text: `${speakerId}: ${turn.text}`,
-                speechMetadata: {
-                  speaker: speakerId,
-                  style: `${speakerStyle}${turnEmotion}${practicePace} ${GURMUKHI_MATRA_FIDELITY_NOTE} Authentic native Punjabi pronunciation and natural human conversational emotion.`,
-                },
-              };
-            });
+                return {
+                  text: `${speakerId}: ${turn.text}`,
+                  speechMetadata: {
+                    speaker: speakerId,
+                    style: `${speakerStyle}${turnEmotion}${practicePace} ${GURMUKHI_MATRA_FIDELITY_NOTE} Authentic native Punjabi pronunciation and natural human conversational emotion.`,
+                  },
+                };
+              });
 
-            try {
-              const response = await withRetry(
-                () =>
-                  ai.models.generateContent({
-                    model: 'gemini-3.8-flash-tts',
-                    contents: [{ role: 'user', parts }],
-                    config: {
-                      responseModalities: ['AUDIO'],
-                      speechConfig: {
-                        multiSpeakerVoiceConfig: {
-                          speakerVoiceConfigs: [
-                            {
-                              speaker: 'SpeakerA',
-                              voiceConfig: {
-                                prebuiltVoiceConfig: { voiceName: voiceA },
+              try {
+                const response = await withRetry(
+                  () =>
+                    ai.models.generateContent({
+                      model: 'gemini-3.8-flash-tts',
+                      contents: [{ role: 'user', parts }],
+                      config: {
+                        responseModalities: ['AUDIO'],
+                        speechConfig: {
+                          multiSpeakerVoiceConfig: {
+                            speakerVoiceConfigs: [
+                              {
+                                speaker: 'SpeakerA',
+                                voiceConfig: {
+                                  prebuiltVoiceConfig: { voiceName: voiceA },
+                                },
                               },
-                            },
+                              {
+                                speaker: 'SpeakerB',
+                                voiceConfig: {
+                                  prebuiltVoiceConfig: { voiceName: voiceB },
+                                },
+                              },
+                            ],
+                          },
+                        },
+                      },
+                    }),
+                  2
+                );
+
+                const base64Audio =
+                  response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+                if (!base64Audio) {
+                  throw new Error('The dialogue voice engine returned an empty audio response.');
+                }
+                wavSegments.push({
+                  wav: Uint8Array.from(Buffer.from(base64Audio, 'base64')),
+                  gapBeforeMs: batch.gapBeforeMs,
+                });
+                synthesizedByFlagship = true;
+              } catch (primaryErr) {
+                if (shouldFallbackToAlternateModel(primaryErr)) {
+                  modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
+                } else {
+                  throw primaryErr;
+                }
+              }
+            }
+
+            if (!synthesizedByFlagship) {
+              usedModelHeader = 'gemini-3.8-flash-lite-tts';
+              const speakerBlocks = groupConsecutiveSpeakerTurns(batch.turns);
+              for (let bIdx = 0; bIdx < speakerBlocks.length; bIdx++) {
+                const block = speakerBlocks[bIdx];
+                const entersPractice =
+                  bIdx > 0 &&
+                  block.turns.some((t) => t.startsNewPracticeWord) &&
+                  !speakerBlocks[bIdx - 1].turns.some((t) => t.isPracticeWord);
+                const blockGapMs =
+                  bIdx === 0
+                    ? batch.gapBeforeMs
+                    : entersPractice
+                      ? 1300
+                      : block.turns[0].isPracticeWord
+                        ? 950
+                        : 260;
+
+                await synthesizeSingleSpeakerBlockWithLite(ai, block.turns, blockGapMs);
+                if (bIdx < speakerBlocks.length - 1) {
+                  await new Promise((resolve) => setTimeout(resolve, 120));
+                }
+              }
+            }
+          } else {
+            const soleSlot = batch.turns[0].speakerSlot;
+            const isA = soleSlot === 'A';
+            const soleVoice = isA ? voiceA : voiceB;
+            const soleStyle = isA ? styleA : styleB;
+            const anyPractice = batch.turns.some((t) => t.isPracticeWord);
+            const emotionNotes = batch.turns
+              .map((t) => t.emotionNote)
+              .filter(Boolean)
+              .join('; ');
+            const combinedText = batch.turns.map((t) => t.text).join('\n\n');
+
+            let synthesizedSoleByFlagship = false;
+            if (modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts')) {
+              try {
+                const response = await withRetry(
+                  () =>
+                    ai.models.generateContent({
+                      model: 'gemini-3.8-flash-tts',
+                      contents: [
+                        {
+                          role: 'user',
+                          parts: [
                             {
-                              speaker: 'SpeakerB',
-                              voiceConfig: {
-                                prebuiltVoiceConfig: { voiceName: voiceB },
+                              text: combinedText,
+                              speechMetadata: {
+                                style: `${soleStyle}${emotionNotes ? ` Emotion/tone: ${emotionNotes}.` : ''}${anyPractice ? ` ${SLOW_PRACTICE_WORDS_DIRECTION}` : ''} ${GURMUKHI_MATRA_FIDELITY_NOTE} Authentic native Punjabi pronunciation.`,
                               },
                             },
                           ],
                         },
-                      },
-                    },
-                  }),
-                2
-              );
-
-              const base64Audio =
-                response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-              if (!base64Audio) {
-                throw new Error('The dialogue voice engine returned an empty audio response.');
-              }
-              wavSegments.push({
-                wav: Uint8Array.from(Buffer.from(base64Audio, 'base64')),
-                gapBeforeMs: batch.gapBeforeMs,
-              });
-              synthesizedByFlagship = true;
-            } catch (primaryErr) {
-              if (shouldFallbackToAlternateModel(primaryErr)) {
-                modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
-              } else {
-                throw primaryErr;
-              }
-            }
-          }
-
-          if (!synthesizedByFlagship) {
-            // Seamless dual-voice fallback via high-quota gemini-3.8-flash-lite-tts:
-            // synthesize each speaker block with its exact assigned voice (Teacher vs Student)
-            // and stitch with natural conversational pauses.
-            usedModelHeader = 'gemini-3.8-flash-lite-tts';
-            const speakerBlocks = groupConsecutiveSpeakerTurns(batch.turns);
-            for (let bIdx = 0; bIdx < speakerBlocks.length; bIdx++) {
-              const block = speakerBlocks[bIdx];
-              const entersPractice =
-                bIdx > 0 &&
-                block.turns.some((t) => t.startsNewPracticeWord) &&
-                !speakerBlocks[bIdx - 1].turns.some((t) => t.isPracticeWord);
-              const blockGapMs =
-                bIdx === 0
-                  ? batch.gapBeforeMs
-                  : entersPractice
-                    ? 1300
-                    : block.turns[0].isPracticeWord
-                      ? 950
-                      : 260;
-
-              await synthesizeSingleSpeakerBlockWithLite(block.turns, blockGapMs);
-              if (bIdx < speakerBlocks.length - 1) {
-                await new Promise((resolve) => setTimeout(resolve, 120));
-              }
-            }
-          }
-        } else {
-          // Single-speaker isolated batch (e.g., Teacher slowly explaining Practice Words)
-          const soleSlot = batch.turns[0].speakerSlot;
-          const isA = soleSlot === 'A';
-          const soleVoice = isA ? voiceA : voiceB;
-          const soleStyle = isA ? styleA : styleB;
-          const anyPractice = batch.turns.some((t) => t.isPracticeWord);
-          const emotionNotes = batch.turns
-            .map((t) => t.emotionNote)
-            .filter(Boolean)
-            .join('; ');
-          const combinedText = batch.turns.map((t) => t.text).join('\n\n');
-
-          let synthesizedSoleByFlagship = false;
-          if (modelQuotaBreaker.isAvailable('gemini-3.8-flash-tts')) {
-            try {
-              const response = await withRetry(
-                () =>
-                  ai.models.generateContent({
-                    model: 'gemini-3.8-flash-tts',
-                    contents: [
-                      {
-                        role: 'user',
-                        parts: [
-                          {
-                            text: combinedText,
-                            speechMetadata: {
-                              style: `${soleStyle}${emotionNotes ? ` Emotion/tone: ${emotionNotes}.` : ''}${anyPractice ? ` ${SLOW_PRACTICE_WORDS_DIRECTION}` : ''} ${GURMUKHI_MATRA_FIDELITY_NOTE} Authentic native Punjabi pronunciation.`,
-                            },
+                      ],
+                      config: {
+                        responseModalities: ['AUDIO'],
+                        speechConfig: {
+                          voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: soleVoice },
                           },
-                        ],
-                      },
-                    ],
-                    config: {
-                      responseModalities: ['AUDIO'],
-                      speechConfig: {
-                        voiceConfig: {
-                          prebuiltVoiceConfig: { voiceName: soleVoice },
                         },
                       },
-                    },
-                  }),
-                2
-              );
+                    }),
+                  2
+                );
 
-              const base64Audio =
-                response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-              if (!base64Audio) {
-                throw new Error('The dialogue voice engine returned an empty audio response.');
-              }
-              wavSegments.push({
-                wav: Uint8Array.from(Buffer.from(base64Audio, 'base64')),
-                gapBeforeMs: batch.gapBeforeMs,
-              });
-              synthesizedSoleByFlagship = true;
-            } catch (primaryErr) {
-              if (shouldFallbackToAlternateModel(primaryErr)) {
-                modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
-              } else {
-                throw primaryErr;
+                const base64Audio =
+                  response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+                if (!base64Audio) {
+                  throw new Error('The dialogue voice engine returned an empty audio response.');
+                }
+                wavSegments.push({
+                  wav: Uint8Array.from(Buffer.from(base64Audio, 'base64')),
+                  gapBeforeMs: batch.gapBeforeMs,
+                });
+                synthesizedSoleByFlagship = true;
+              } catch (primaryErr) {
+                if (shouldFallbackToAlternateModel(primaryErr)) {
+                  modelQuotaBreaker.recordError('gemini-3.8-flash-tts', primaryErr);
+                } else {
+                  throw primaryErr;
+                }
               }
             }
-          }
 
-          if (!synthesizedSoleByFlagship) {
-            usedModelHeader = 'gemini-3.8-flash-lite-tts';
-            await synthesizeSingleSpeakerBlockWithLite(batch.turns, batch.gapBeforeMs);
+            if (!synthesizedSoleByFlagship) {
+              usedModelHeader = 'gemini-3.8-flash-lite-tts';
+              await synthesizeSingleSpeakerBlockWithLite(ai, batch.turns, batch.gapBeforeMs);
+            }
           }
-        }
+        });
       }
 
       const finalWav = concatWavBuffersWithGaps(wavSegments);
@@ -978,42 +1032,43 @@ async function startServer() {
         return res.status(400).json({ error: 'Please enter some text to enhance.' });
       }
 
-      const ai = getAiClient();
       const instruction =
         mode === 'gurmukhi'
           ? `You are a native Punjabi linguist. Convert the user's text (whether Romanized Punjabi, Hindi-mixed, or English) into natural, authentic, spoken Gurmukhi Punjabi (ਪੰਜਾਬੀ) script with proper Gurmukhi punctuation (।, !, ?). Keep the exact meaning and conversational energy. Output ONLY the final Gurmukhi script with no commentary or quotes.`
           : `You are an elite Punjabi voiceover director. Rewrite and polish the user's Punjabi script into vivid, natural spoken Gurmukhi Punjabi optimized for "${emotionLabel || 'energetic and emotional'}" human voiceover delivery. Preserve the user's exact message, improve natural spoken rhythm, add Gurmukhi punctuation (।, !, ?, ...), and sparingly insert 1 to 3 realistic vocal cues (<breath>, <laugh>, or <gasp>) ONLY where a real human voice actor would naturally breathe or react. Output ONLY the enhanced Gurmukhi script with no explanation or markdown.`;
 
-      let response;
-      try {
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: cleaned,
-              config: {
-                systemInstruction: instruction,
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              },
-            }),
-          2
-        );
-      } catch (primaryErr) {
-        if (!isTransientError(primaryErr)) throw primaryErr;
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: cleaned,
-              config: {
-                systemInstruction: instruction,
-              },
-            }),
-          2
-        );
-      }
+      const enhanced = await runWithDynamicKeys(req, res, async (ai) => {
+        let response;
+        try {
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-4-hydrogen',
+                contents: cleaned,
+                config: {
+                  systemInstruction: instruction,
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                },
+              }),
+            2
+          );
+        } catch (primaryErr) {
+          if (!isTransientError(primaryErr)) throw primaryErr;
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: cleaned,
+                config: {
+                  systemInstruction: instruction,
+                },
+              }),
+            2
+          );
+        }
+        return (response.text ?? '').trim();
+      });
 
-      const enhanced = (response.text ?? '').trim();
       if (!enhanced) {
         throw new Error('Could not enhance the script. Please try again.');
       }
@@ -1025,7 +1080,6 @@ async function startServer() {
     }
   });
 
-  // Multimodal Matter / PDF / Photo / Text -> Auto-Detect Type + Review-ready Expressive Punjabi Script (Step 1)
   app.post('/api/script/from-matter', async (req, res) => {
     try {
       const {
@@ -1049,7 +1103,6 @@ async function startServer() {
           .json({ error: 'Please upload a PDF/photo or paste Punjabi matter first.' });
       }
 
-      const ai = getAiClient();
       const parts: Array<
         { inlineData: { mimeType: string; data: string } } | { text: string }
       > = [];
@@ -1100,42 +1153,44 @@ async function startServer() {
         required: ['detectedType', 'detectedTitle', 'script'],
       };
 
-      let response;
-      try {
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: { parts },
-              config: {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                responseSchema,
-                thinkingConfig: {
-                  thinkingLevel: hasFile ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+      const rawJson = await runWithDynamicKeys(req, res, async (ai) => {
+        let response;
+        try {
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-4-hydrogen',
+                contents: { parts },
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema,
+                  thinkingConfig: {
+                    thinkingLevel: hasFile ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+                  },
                 },
-              },
-            }),
-          2
-        );
-      } catch (primaryErr) {
-        if (!isTransientError(primaryErr)) throw primaryErr;
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: { parts },
-              config: {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                responseSchema,
-              },
-            }),
-          2
-        );
-      }
+              }),
+            2
+          );
+        } catch (primaryErr) {
+          if (!isTransientError(primaryErr)) throw primaryErr;
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: { parts },
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  responseSchema,
+                },
+              }),
+            2
+          );
+        }
+        return (response.text ?? '').trim();
+      });
 
-      const rawJson = (response.text ?? '').trim();
       if (!rawJson) {
         throw new Error('Could not extract a script from this matter. Please try again.');
       }
@@ -1177,7 +1232,6 @@ async function startServer() {
     }
   });
 
-  // Step 2: Approved Punjabi Script -> Master Prompt v4.0 Bifurcated slideSteps JSON
   app.post('/api/script/to-json', async (req, res) => {
     try {
       const { script, systemPrompt } = req.body as {
@@ -1192,45 +1246,46 @@ async function startServer() {
           .json({ error: 'Please generate or enter a Step 1 script before creating Step 2 JSON.' });
       }
 
-      const ai = getAiClient();
       const systemInstruction =
         systemPrompt?.trim() ||
         'Convert the provided Punjabi script into a valid bifurcated slideSteps JSON array.';
 
       const userPrompt = `Approved Step 1 Punjabi Script:\n\n${cleaned}\n\nਹੁਣ ਤੁਸੀਂ ਦੂਸਰਾ ਸਟੈੱਪ ਕਰੋ (Generate the complete, valid bifurcated slideSteps JSON array now).`;
 
-      let response;
-      try {
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-4-hydrogen',
-              contents: userPrompt,
-              config: {
-                systemInstruction,
-                responseMimeType: 'application/json',
-                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-              },
-            }),
-          2
-        );
-      } catch (primaryErr) {
-        if (!isTransientError(primaryErr)) throw primaryErr;
-        response = await withRetry(
-          () =>
-            ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
-              contents: userPrompt,
-              config: {
-                systemInstruction,
-                responseMimeType: 'application/json',
-              },
-            }),
-          2
-        );
-      }
+      const rawText = await runWithDynamicKeys(req, res, async (ai) => {
+        let response;
+        try {
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-4-hydrogen',
+                contents: userPrompt,
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+                },
+              }),
+            2
+          );
+        } catch (primaryErr) {
+          if (!isTransientError(primaryErr)) throw primaryErr;
+          response = await withRetry(
+            () =>
+              ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: userPrompt,
+                config: {
+                  systemInstruction,
+                  responseMimeType: 'application/json',
+                },
+              }),
+            2
+          );
+        }
+        return (response.text ?? '').trim();
+      });
 
-      const rawText = (response.text ?? '').trim();
       const unfenced = rawText
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```$/i, '')
