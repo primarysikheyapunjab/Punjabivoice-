@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Languages, Loader2, Mic, Sparkles, X } from 'lucide-react';
+import { ApiKeyManagerModal } from './components/ApiKeyManagerModal';
 import { AudioWaveformPlayer } from './components/AudioWaveformPlayer';
 import { DialogueEditor } from './components/DialogueEditor';
 import { MatterScriptStudio } from './components/MatterScriptStudio';
@@ -24,6 +25,13 @@ import type {
   TtsEngine,
   UiLanguage,
 } from './types/voice';
+import {
+  getApiKeyHeaders,
+  readApiKeyStore,
+  subscribeApiKeyStore,
+  syncActiveKeyIndexFromResponse,
+  type ApiKeyStoreState,
+} from './utils/apiKeyManager';
 import {
   batchDialogueTurnsForTts,
   buildExpressiveStylePrompt,
@@ -54,9 +62,14 @@ async function fetchWavWithRetry(
     try {
       const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getApiKeyHeaders(),
+        },
         body: JSON.stringify(payload),
       });
+
+      syncActiveKeyIndexFromResponse(res);
 
       if (!res.ok) {
         let errText = `${fallbackError} (HTTP ${res.status})`;
@@ -100,6 +113,14 @@ async function fetchWavWithRetry(
 export default function App() {
   const [lang, setLang] = useState<UiLanguage>('pa');
   const [mode, setMode] = useState<StudioMode>('dialogue');
+
+  // Dynamic API Key Manager state
+  const [apiKeyStore, setApiKeyStore] = useState<ApiKeyStoreState>(() => readApiKeyStore());
+  const [isKeyModalOpen, setIsKeyModalOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    return subscribeApiKeyStore(setApiKeyStore);
+  }, []);
 
   // Single-voice composer state
   const [script, setScript] = useState<string>(SAMPLE_SCRIPTS[0].text);
@@ -258,13 +279,17 @@ export default function App() {
       const activeEmotion = EMOTION_PRESETS.find((e) => e.id === emotionId);
       const res = await fetch('/api/script/enhance', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getApiKeyHeaders(),
+        },
         body: JSON.stringify({
           text: script,
           mode: enhanceType,
           emotionLabel: activeEmotion?.labelEn ?? 'High-Energy Punjabi Host',
         }),
       });
+      syncActiveKeyIndexFromResponse(res);
       const data = (await res.json()) as { text?: string; error?: string };
       if (!res.ok || !data.text) {
         throw new Error(data.error || 'Could not enhance script.');
@@ -569,12 +594,23 @@ export default function App() {
         lang={lang}
         mode={mode}
         takesCount={takes.length}
+        keysCount={apiKeyStore.keys.length}
+        activeKeyIndex={apiKeyStore.activeIndex}
+        onOpenApiKeys={() => setIsKeyModalOpen(true)}
         onToggleLanguage={() => setLang((prev) => (prev === 'pa' ? 'en' : 'pa'))}
         onSelectMode={(next) => {
           setMode(next);
           setErrorMessage(null);
         }}
         onJumpToSection={handleJumpToSection}
+      />
+
+      <ApiKeyManagerModal
+        isOpen={isKeyModalOpen}
+        lang={lang}
+        store={apiKeyStore}
+        onClose={() => setIsKeyModalOpen(false)}
+        onStoreUpdated={setApiKeyStore}
       />
 
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-7 flex flex-col gap-8">
