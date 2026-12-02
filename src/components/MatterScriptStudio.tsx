@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { VoicePreviewController } from '../hooks/useVoicePreview';
 import type { PrebuiltVoiceName, UiLanguage } from '../types/voice';
+import { getApiKeyHeaders, syncActiveKeyIndexFromResponse } from '../utils/apiKeyManager';
 import {
   buildBifurcatedJsonPrompt,
   buildMatterToScriptPrompt,
@@ -330,7 +331,10 @@ export function MatterScriptStudio({
 
       const res = await fetch('/api/script/from-matter', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getApiKeyHeaders(),
+        },
         body: JSON.stringify({
           rawText: textPayload || undefined,
           fileBase64: activeDoc?.base64,
@@ -338,6 +342,8 @@ export function MatterScriptStudio({
           systemPrompt,
         }),
       });
+
+      syncActiveKeyIndexFromResponse(res);
 
       const data = (await res.json()) as {
         detectedType?: Exclude<MatterContentType, 'auto'>;
@@ -376,12 +382,17 @@ export function MatterScriptStudio({
 
       const res = await fetch('/api/script/to-json', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...getApiKeyHeaders(),
+        },
         body: JSON.stringify({
           script: draftScript,
           systemPrompt,
         }),
       });
+
+      syncActiveKeyIndexFromResponse(res);
 
       const data = (await res.json()) as {
         formattedJson?: string;
