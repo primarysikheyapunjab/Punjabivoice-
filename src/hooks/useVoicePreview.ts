@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PrebuiltVoiceName } from '../types/voice';
+import { getApiKeyHeaders, syncActiveKeyIndexFromResponse } from '../utils/apiKeyManager';
 import type { VoicePreviewRole } from '../utils/ttsHelpers';
 
 export interface VoicePreviewController {
@@ -21,7 +22,7 @@ export function useVoicePreview(): VoicePreviewController {
   const [previewError, setPreviewError] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const cacheRef = useRef<Map<string, string>>(new Map());
+  const cacheRef = useRef>(new Map());
   const requestIdRef = useRef<number>(0);
 
   const stopPreview = useCallback(() => {
@@ -97,13 +98,18 @@ export function useVoicePreview(): VoicePreviewController {
       try {
         const res = await fetch('/api/tts/preview', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            ...getApiKeyHeaders(),
+          },
           body: JSON.stringify({
             voiceName: voiceId,
             role,
             customStyle: customStyle?.trim() || undefined,
           }),
         });
+
+        syncActiveKeyIndexFromResponse(res);
 
         if (!res.ok) {
           let errMsg = `Voice preview failed (${res.status}).`;
