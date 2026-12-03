@@ -61,7 +61,6 @@ async function runWithDynamicKeys<T>(
     }
   }
 
-  // Fallback to server environment key when user key list is empty
   if (userKeys.length === 0) {
     const envKey = process.env.GEMINI_API_KEY?.trim();
     if (!envKey) {
@@ -475,32 +474,44 @@ async function startServer() {
           if (hitWhileQueued) return hitWhileQueued;
 
           return runWithDynamicKeys(req, res, async (ai) => {
-            const response = await withRetry(
-              () =>
-                ai.models.generateContent({
-                  model: 'gemini-3.8-flash-lite-tts',
-                  contents: [
-                    {
-                      role: 'user',
-                      parts: [
-                        {
-                          text: sampleText,
-                          speechMetadata: { style: styleDirective },
+            const callPreviewModel = (targetModel: string) =>
+              withRetry(
+                () =>
+                  ai.models.generateContent({
+                    model: targetModel,
+                    contents: [
+                      {
+                        role: 'user',
+                        parts: [
+                          {
+                            text: sampleText,
+                            speechMetadata: { style: styleDirective },
+                          },
+                        ],
+                      },
+                    ],
+                    config: {
+                      responseModalities: ['AUDIO'],
+                      speechConfig: {
+                        voiceConfig: {
+                          prebuiltVoiceConfig: { voiceName: selectedVoice },
                         },
-                      ],
-                    },
-                  ],
-                  config: {
-                    responseModalities: ['AUDIO'],
-                    speechConfig: {
-                      voiceConfig: {
-                        prebuiltVoiceConfig: { voiceName: selectedVoice },
                       },
                     },
-                  },
-                }),
-              2
-            );
+                  }),
+                2
+              );
+
+            let response;
+            try {
+              response = await callPreviewModel('gemini-3.8-flash-tts');
+            } catch (primaryErr) {
+              if (shouldFallbackToAlternateModel(primaryErr)) {
+                response = await callPreviewModel('gemini-3.8-flash-lite-tts');
+              } else {
+                throw primaryErr;
+              }
+            }
 
             const base64Audio =
               response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
