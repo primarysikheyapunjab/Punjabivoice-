@@ -115,20 +115,18 @@ export function MatterScriptStudio({
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const rawMatterRef = useRef<HTMLTextAreaElement | null>(null);
 
-  // Separate dedicated input sources: PDF vs Photo vs Direct Text
   const [inputSource, setInputSource] = useState<MatterInputSource>('pdf');
   const [attachedPdf, setAttachedPdf] = useState<AttachedDocument | null>(null);
   const [attachedPhoto, setAttachedPhoto] = useState<AttachedDocument | null>(null);
   const [rawMatter, setRawMatter] = useState<string>('');
 
-  // Auto-detect Morning Slide vs Textbook Chapter + v4.0 Option 1 / Option 2
   const [contentType, setContentType] = useState<MatterContentType>('auto');
   const [pageScope, setPageScope] = useState<MatterPageScope>('page1-punjabi');
   const [outputFormat, setOutputFormat] = useState<MatterOutputFormat>('dialogue');
-  const [includeCommentNotice, setIncludeCommentNotice] = useState<boolean>(true);
+  // ਬਾਈ ਡਿਫਾਲਟ: ਬਿਨਾਂ ਕਮੈਂਟ ਸੂਚਨਾ (Option 2)
+  const [includeCommentNotice, setIncludeCommentNotice] = useState<boolean>(false);
   const [extraNotes, setExtraNotes] = useState<string>('');
 
-  // Step 1 Review state
   const [draftScript, setDraftScript] = useState<string>('');
   const [detectedType, setDetectedType] = useState<Exclude<MatterContentType, 'auto'> | null>(
     null
@@ -138,14 +136,12 @@ export function MatterScriptStudio({
   const [isLoadingDemoPdf, setIsLoadingDemoPdf] = useState<boolean>(false);
   const [localError, setLocalError] = useState<string | null>(null);
 
-  // Step 2 Bifurcated JSON state
   const [bifurcatedJson, setBifurcatedJson] = useState<string>('');
   const [jsonSlideCount, setJsonSlideCount] = useState<number>(0);
   const [isBuildingJson, setIsBuildingJson] = useState<boolean>(false);
   const [copiedJson, setCopiedJson] = useState<boolean>(false);
   const [copiedPrompt, setCopiedPrompt] = useState<boolean>(false);
 
-  // Revoke photo object URL on cleanup
   const photoPreviewRef = useRef<string | undefined>(undefined);
   photoPreviewRef.current = attachedPhoto?.previewUrl;
   useEffect(() => {
@@ -466,7 +462,6 @@ export function MatterScriptStudio({
 
   return (
     <div className="flex flex-col gap-6">
-      {/* Hidden dedicated native file inputs (PDF-only vs Photo-only) */}
       <input
         ref={pdfInputRef}
         type="file"
@@ -484,7 +479,6 @@ export function MatterScriptStudio({
         className="hidden"
       />
 
-      {/* Step 1: Choose Source (PDF vs Photo vs Direct Matter) + Auto-Detect + Option 1/2 */}
       <div className="flex flex-col gap-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
@@ -530,7 +524,6 @@ export function MatterScriptStudio({
           </div>
         ) : null}
 
-        {/* 3 Separate Dedicated Input Source Buttons */}
         <div
           role="tablist"
           aria-label={lang === 'pa' ? 'ਅਪਲੋਡ ਸਰੋਤ ਚੁਣੋ' : 'Select input source'}
@@ -624,7 +617,6 @@ export function MatterScriptStudio({
           </button>
         </div>
 
-        {/* Dedicated Active Source Panel */}
         {inputSource === 'pdf' ? (
           <div className="flex flex-col gap-3">
             {attachedPdf ? (
@@ -758,7 +750,6 @@ export function MatterScriptStudio({
           />
         )}
 
-        {/* Auto-Detect Content Type + PDF Page Scope + Voice Format */}
         <div
           className={`grid grid-cols-1 gap-3 ${
             inputSource === 'pdf' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'
@@ -841,7 +832,6 @@ export function MatterScriptStudio({
           </div>
         </div>
 
-        {/* Default Teacher & Student Voices (Always Ready & Auditionable Right From Start) */}
         <div className="pt-2 border-t border-zinc-100 flex flex-col gap-2">
           <div className="flex items-baseline justify-between gap-2">
             <span className="text-xs font-semibold text-zinc-800">
@@ -900,7 +890,6 @@ export function MatterScriptStudio({
           )}
         </div>
 
-        {/* Section 1 Interactive Initialization: Option 1 vs Option 2 Student Comment Notice */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-zinc-100">
           <span className="text-xs font-semibold text-zinc-800">
             {lang === 'pa'
@@ -977,7 +966,6 @@ export function MatterScriptStudio({
         </div>
       </div>
 
-      {/* Step 2: Review & Edit Generated Script + Voiceover + Step 2 Bifurcated JSON */}
       <div className="pt-5 border-t border-zinc-200 flex flex-col gap-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-semibold text-zinc-900">
@@ -1003,7 +991,6 @@ export function MatterScriptStudio({
           ) : null}
         </div>
 
-        {/* Clean unboxed auto-detection metadata line */}
         {detectedType ? (
           <div
             data-testid="detected-content-info"
@@ -1048,7 +1035,6 @@ export function MatterScriptStudio({
 
         {draftScript.trim() ? (
           <div className="flex flex-col gap-3 pt-2 border-t border-zinc-100">
-            {/* Voice Mode Confirmation */}
             <div className="flex flex-wrap items-center justify-between gap-3">
               <span className="text-xs font-semibold text-zinc-800">
                 {lang === 'pa'
@@ -1089,7 +1075,6 @@ export function MatterScriptStudio({
               </div>
             </div>
 
-            {/* Action Row: Open in Studio, Generate Voice, OR Step 2 Bifurcated JSON */}
             <div className="flex flex-wrap items-center justify-between gap-2.5">
               <button
                 type="button"
@@ -1146,7 +1131,6 @@ export function MatterScriptStudio({
         ) : null}
       </div>
 
-      {/* Step 2 Output: Bifurcated slideSteps JSON (Screen-Typed HTML vs Audio-Only) */}
       {bifurcatedJson ? (
         <div className="pt-5 border-t border-zinc-200 flex flex-col gap-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1204,7 +1188,6 @@ export function MatterScriptStudio({
         </div>
       ) : null}
 
-      {/* Master Expressive Direction Prompt Reference (Copyable) */}
       <div className="pt-5 border-t border-zinc-200 flex flex-col gap-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold text-zinc-900">
