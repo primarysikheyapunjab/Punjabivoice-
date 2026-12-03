@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Download, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
+import { Download, Music, Pause, Play, RotateCcw, Volume2, VolumeX } from 'lucide-react';
 import type { CopyBundle } from '../data/i18n';
 import type { GeneratedTake, UiLanguage } from '../types/voice';
 import { formatTimecode } from '../utils/ttsHelpers';
@@ -12,7 +12,171 @@ interface AudioWaveformPlayerProps {
   onDurationResolved?: (takeId: string, durationSec: number) => void;
 }
 
+type BgMusicPresetId = 'none' | 'violin' | 'veena' | 'harmonium-tabla';
+
+interface BgMusicPreset {
+  id: BgMusicPresetId;
+  labelPa: string;
+  labelEn: string;
+}
+
+const BG_MUSIC_PRESETS: BgMusicPreset[] = [
+  { id: 'none', labelPa: 'ਕੋਈ ਨਹੀਂ (OFF)', labelEn: 'None (OFF)' },
+  { id: 'violin', labelPa: 'ਵਾਇਲਨ / ਸਿਤਾਰ', labelEn: 'Violin & Strings' },
+  { id: 'veena', labelPa: 'ਵੀਣਾ / ਤਾਨਪੁਰਾ', labelEn: 'Veena & Tanpura' },
+  { id: 'harmonium-tabla', labelPa: 'ਹਾਰਮੋਨੀਅਮ ਤੇ ਤਬਲਾ', labelEn: 'Harmonium & Tabla' },
+];
+
 const SPEED_OPTIONS = [0.85, 1, 1.15, 1.3];
+
+// Helper to synthesize lush ambient Indian instruments into an AudioBuffer
+function renderAmbientMusicBuffer(
+  ctx: BaseAudioContext,
+  preset: Exclude<BgMusicPresetId, 'none'>,
+  durationSec: number,
+  sampleRate: number
+): AudioBuffer {
+  const totalSamples = Math.max(1, Math.ceil(durationSec * sampleRate));
+  const buffer = ctx.createBuffer(1, totalSamples, sampleRate);
+  const data = buffer.getChannelData(0);
+
+  // Sa = C#3 (138.59 Hz), Pa = G#3 (207.65 Hz), Sa' = C#4 (277.18 Hz), Ga = F4 (349.23 Hz), Ma = F#4 (369.99 Hz), Dha = A#4 (466.16 Hz)
+  const sa = 138.59;
+  const pa = 207.65;
+  const saHigh = 277.18;
+  const ga = 349.23;
+  const ma = 369.99;
+  const paHigh = 415.3;
+
+  const fadeSamples = Math.min(Math.floor(sampleRate * 1.2), Math.floor(totalSamples * 0.25));
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    let sample = 0;
+
+    if (preset === 'violin') {
+      // Emotional Raag Yaman/Bhairavi style slow melodic phrasing with gentle vibrato
+      const vibrato = Math.sin(2 * Math.PI * 5.2 * t) * 1.8;
+      const phrasePos = (t % 12) / 12;
+      let leadFreq = paHigh;
+      if (phrasePos < 0.25) leadFreq = paHigh;
+      else if (phrasePos < 0.5) leadFreq = ma;
+      else if (phrasePos < 0.75) leadFreq = ga;
+      else leadFreq = saHigh;
+
+      const f = leadFreq + vibrato;
+      const bow = 0.65 + 0.35 * Math.sin(2 * Math.PI * 0.25 * t);
+      const violinTone =
+        0.55 * Math.sin(2 * Math.PI * f * t) +
+        0.28 * Math.sin(2 * Math.PI * f * 2 * t) +
+        0.12 * Math.sin(2 * Math.PI * f * 3 * t);
+      const warmPad =
+        0.35 * Math.sin(2 * Math.PI * sa * t) + 0.25 * Math.sin(2 * Math.PI * pa * t);
+
+      sample = violinTone * bow * 0.55 + warmPad * 0.45;
+    } else if (preset === 'veena') {
+      // Serene Tanpura drone (Pa - Sa' - Sa' - Sa) + delicate plucked Veena harmonics
+      const cycle = t % 4.0;
+      const pluckEnv = (offset: number) => {
+        const dt = (cycle - offset + 4.0) % 4.0;
+        return Math.exp(-dt * 2.1);
+      };
+      const string1 = Math.sin(2 * Math.PI * pa * t) * pluckEnv(0.0);
+      const string2 = Math.sin(2 * Math.PI * saHigh * t) * pluckEnv(1.0);
+      const string3 = Math.sin(2 * Math.PI * saHigh * 1.002 * t) * pluckEnv(2.0);
+      const string4 = Math.sin(2 * Math.PI * sa * t) * pluckEnv(3.0);
+
+      // Gentle veena melody pluck every 6 seconds
+      const vCycle = t % 6.0;
+      const vNotes = [paHigh, ga, saHigh, pa];
+      const vNote = vNotes[Math.floor(t / 6.0) % vNotes.length];
+      const vEnv = Math.exp(-vCycle * 1.6);
+      const veenaPluck =
+        (0.6 * Math.sin(2 * Math.PI * vNote * t) + 0.3 * Math.sin(2 * Math.PI * vNote * 2 * t)) *
+        vEnv;
+
+      sample = (string1 + string2 + string3 + string4) * 0.28 + veenaPluck * 0.32;
+    } else if (preset === 'harmonium-tabla') {
+      // Warm Harmonium chord reed drone + soft Dadra/Keherwa Tabla pulse
+      const reed =
+        0.4 * Math.sin(2 * Math.PI * sa * t) +
+        0.3 * Math.sin(2 * Math.PI * pa * t) +
+        0.22 * Math.sin(2 * Math.PI * ga * t) +
+        0.15 * Math.sin(2 * Math.PI * saHigh * t);
+      const bellows = 0.8 + 0.2 * Math.sin(2 * Math.PI * 0.4 * t);
+
+      // Soft 6-beat Dadra tabla rhythm (Dha - Dhin - Na | Dha - Tin - Na)
+      const beatLen = 0.55;
+      const beatIdx = Math.floor(t / beatLen) % 6;
+      const beatPhase = t % beatLen;
+      let tabla = 0;
+
+      if (beatIdx === 0 || beatIdx === 3) {
+        // Bass 'Dha' (Bayan + Dayan)
+        const pitchDrop = 92 * Math.exp(-beatPhase * 14) + 68;
+        tabla = Math.sin(2 * Math.PI * pitchDrop * beatPhase) * Math.exp(-beatPhase * 8) * 0.65;
+      } else if (beatIdx === 1 || beatIdx === 4) {
+        // Mid 'Dhin / Tin'
+        tabla = Math.sin(2 * Math.PI * 207.65 * beatPhase) * Math.exp(-beatPhase * 11) * 0.35;
+      } else {
+        // Crisp 'Na'
+        tabla = Math.sin(2 * Math.PI * 277.18 * beatPhase) * Math.exp(-beatPhase * 16) * 0.25;
+      }
+
+      sample = reed * bellows * 0.45 + tabla * 0.55;
+    }
+
+    // Smooth fade-in and fade-out at track edges
+    let envelope = 1;
+    if (fadeSamples > 0) {
+      if (i < fadeSamples) envelope = i / fadeSamples;
+      else if (i > totalSamples - fadeSamples) envelope = (totalSamples - i) / fadeSamples;
+    }
+
+    data[i] = Math.max(-0.95, Math.min(0.95, sample * envelope));
+  }
+
+  return buffer;
+}
+
+// Encode mono/stereo AudioBuffer to standard 16-bit PCM WAV Blob
+function encodeAudioBufferToWavBlob(buffer: AudioBuffer): Blob {
+  const numChannels = 1;
+  const sampleRate = buffer.sampleRate;
+  const channelData = buffer.getChannelData(0);
+  const dataBytes = channelData.length * 2;
+  const out = new ArrayBuffer(44 + dataBytes);
+  const view = new DataView(out);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + dataBytes, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, dataBytes, true);
+
+  let offset = 44;
+  for (let i = 0; i < channelData.length; i++) {
+    const s = Math.max(-1, Math.min(1, channelData[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  return new Blob([out], { type: 'audio/wav' });
+}
 
 export function AudioWaveformPlayer({
   take,
@@ -24,6 +188,11 @@ export function AudioWaveformPlayer({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  // Live background music WebAudio refs
+  const musicCtxRef = useRef<AudioContext | null>(null);
+  const musicSourceRef = useRef<AudioBufferSourceNode | null>(null);
+  const musicGainRef = useRef<GainNode | null>(null);
+
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
@@ -31,11 +200,84 @@ export function AudioWaveformPlayer({
   const [isMuted, setIsMuted] = useState(false);
   const [peaks, setPeaks] = useState<number[]>([]);
 
+  // Background Music Controls (Default: 'none' / OFF)
+  const [bgMusicPreset, setBgMusicPreset] = useState<BgMusicPresetId>('none');
+  const [bgMusicVolume, setBgMusicVolume] = useState<number>(0.16);
+  const [isMixingDownload, setIsMixingDownload] = useState<boolean>(false);
+
+  const stopLiveMusic = () => {
+    if (musicSourceRef.current) {
+      try {
+        musicSourceRef.current.stop();
+        musicSourceRef.current.disconnect();
+      } catch {
+        // already stopped
+      }
+      musicSourceRef.current = null;
+    }
+    if (musicCtxRef.current) {
+      void musicCtxRef.current.close();
+      musicCtxRef.current = null;
+    }
+    musicGainRef.current = null;
+  };
+
+  // Sync background music playback with voiceover play/pause & preset selection
+  useEffect(() => {
+    stopLiveMusic();
+    if (!isPlaying || bgMusicPreset === 'none' || !take) {
+      return;
+    }
+
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const ctx = new AudioCtx();
+      musicCtxRef.current = ctx;
+
+      const loopDuration = 24;
+      const musicBuf = renderAmbientMusicBuffer(ctx, bgMusicPreset, loopDuration, ctx.sampleRate);
+
+      const source = ctx.createBufferSource();
+      source.buffer = musicBuf;
+      source.loop = true;
+
+      const gain = ctx.createGain();
+      gain.gain.value = isMuted ? 0 : bgMusicVolume;
+
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      source.start(0);
+
+      musicSourceRef.current = source;
+      musicGainRef.current = gain;
+    } catch {
+      // ignore WebAudio autoplay restriction
+    }
+
+    return () => {
+      stopLiveMusic();
+    };
+  }, [isPlaying, bgMusicPreset, take?.id]);
+
+  // Live update music volume without restarting loop
+  useEffect(() => {
+    if (musicGainRef.current && musicCtxRef.current) {
+      musicGainRef.current.gain.setTargetAtTime(
+        isMuted ? 0 : bgMusicVolume,
+        musicCtxRef.current.currentTime,
+        0.05
+      );
+    }
+  }, [bgMusicVolume, isMuted]);
+
   // Decode real audio peaks from the generated WAV blob URL
   useEffect(() => {
     setIsPlaying(false);
     setCurrentTime(0);
     setDuration(take?.durationSec ?? 0);
+    stopLiveMusic();
 
     if (!take?.audioUrl) {
       setPeaks([]);
@@ -47,7 +289,9 @@ export function AudioWaveformPlayer({
       try {
         const res = await fetch(take.audioUrl);
         const arrayBuf = await res.arrayBuffer();
-        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
         const ctx = new AudioCtx();
         const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
         if (cancelled) {
@@ -76,9 +320,10 @@ export function AudioWaveformPlayer({
         onDurationResolved?.(take.id, decoded.duration);
         void ctx.close();
       } catch {
-        // Fallback deterministic bars if AudioContext decoding is unavailable
         if (!cancelled) {
-          setPeaks(Array.from({ length: 72 }, (_, i) => 0.25 + 0.55 * Math.abs(Math.sin(i * 0.45))));
+          setPeaks(
+            Array.from({ length: 72 }, (_, i) => 0.25 + 0.55 * Math.abs(Math.sin(i * 0.45)))
+          );
         }
       }
     };
@@ -86,6 +331,7 @@ export function AudioWaveformPlayer({
     void decodePeaks();
     return () => {
       cancelled = true;
+      stopLiveMusic();
     };
   }, [take?.id, take?.audioUrl]);
 
@@ -180,17 +426,82 @@ export function AudioWaveformPlayer({
     setCurrentTime(ratio * duration);
   };
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!take) return;
-    const safeName = take.title
-      .replace(/[^\p{L}\p{N}_-]+/gu, '_')
-      .slice(0, 36);
-    const link = document.createElement('a');
-    link.href = take.audioUrl;
-    link.download = `${safeName || 'bolivoice_punjabi'}.wav`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const safeName = take.title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 36);
+
+    // If background music is OFF, download original voice WAV directly
+    if (bgMusicPreset === 'none') {
+      const link = document.createElement('a');
+      link.href = take.audioUrl;
+      link.download = `${safeName || 'bolivoice_punjabi'}.wav`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      return;
+    }
+
+    // Mix voiceover + background music into a single downloadable WAV file
+    setIsMixingDownload(true);
+    try {
+      const res = await fetch(take.audioUrl);
+      const rawBuf = await res.arrayBuffer();
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const decodeCtx = new AudioCtx();
+      const voiceBuffer = await decodeCtx.decodeAudioData(rawBuf.slice(0));
+      void decodeCtx.close();
+
+      const sampleRate = voiceBuffer.sampleRate;
+      const totalSamples = voiceBuffer.length;
+      const totalSec = voiceBuffer.duration;
+
+      const offlineCtx = new OfflineAudioContext(1, totalSamples, sampleRate);
+
+      const voiceSource = offlineCtx.createBufferSource();
+      voiceSource.buffer = voiceBuffer;
+      voiceSource.connect(offlineCtx.destination);
+
+      const musicBuffer = renderAmbientMusicBuffer(
+        offlineCtx,
+        bgMusicPreset,
+        totalSec,
+        sampleRate
+      );
+      const musicSource = offlineCtx.createBufferSource();
+      musicSource.buffer = musicBuffer;
+
+      const musicGain = offlineCtx.createGain();
+      musicGain.gain.value = bgMusicVolume;
+      musicSource.connect(musicGain);
+      musicGain.connect(offlineCtx.destination);
+
+      voiceSource.start(0);
+      musicSource.start(0);
+
+      const mixedBuffer = await offlineCtx.startRendering();
+      const mixedBlob = encodeAudioBufferToWavBlob(mixedBuffer);
+      const mixedUrl = URL.createObjectURL(mixedBlob);
+
+      const link = document.createElement('a');
+      link.href = mixedUrl;
+      link.download = `${safeName || 'bolivoice_punjabi'}_with_music.wav`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(mixedUrl), 3000);
+    } catch {
+      // Fallback to raw voice download if offline mixing fails
+      const link = document.createElement('a');
+      link.href = take.audioUrl;
+      link.download = `${safeName || 'bolivoice_punjabi'}.wav`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } finally {
+      setIsMixingDownload(false);
+    }
   };
 
   return (
@@ -215,11 +526,20 @@ export function AudioWaveformPlayer({
         {take ? (
           <button
             type="button"
-            onClick={handleDownload}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-zinc-900 rounded-lg hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-900"
+            onClick={() => void handleDownload()}
+            disabled={isMixingDownload}
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-zinc-900 rounded-lg hover:bg-zinc-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-zinc-900"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
-            {copy.downloadWav}
+            {isMixingDownload
+              ? lang === 'pa'
+                ? 'ਸੰਗੀਤ ਮਿਕਸ ਹੋ ਰਿਹਾ...'
+                : 'Mixing Music...'
+              : bgMusicPreset !== 'none'
+                ? lang === 'pa'
+                  ? 'ਸੰਗੀਤ ਸਮੇਤ ਡਾਊਨਲੋਡ (.wav)'
+                  : 'Download with Music (.wav)'
+                : copy.downloadWav}
           </button>
         ) : null}
       </div>
@@ -360,6 +680,61 @@ export function AudioWaveformPlayer({
                   </button>
                 ))}
               </div>
+            </div>
+          </div>
+
+          {/* Optional Background Music Selector (ON/OFF + Instrument + Volume) */}
+          <div className="mt-4 pt-3.5 border-t border-zinc-100 flex flex-col gap-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800">
+                <Music className="w-3.5 h-3.5 text-[#C2410C]" aria-hidden="true" />
+                <span>
+                  {lang === 'pa'
+                    ? 'ਬੈਕਗ੍ਰਾਊਂਡ ਸੰਗੀਤ / ਧੁਨ (ਚਾਲੂ ਜਾਂ ਬੰਦ ਕਰੋ):'
+                    : 'Background Music / Dhun (Optional ON/OFF):'}
+                </span>
+              </div>
+
+              {bgMusicPreset !== 'none' ? (
+                <div className="flex items-center gap-2 text-xs text-zinc-600">
+                  <span>{lang === 'pa' ? 'ਧੁਨ ਆਵਾਜ਼:' : 'Music Level:'}</span>
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={0.45}
+                    step={0.01}
+                    value={bgMusicVolume}
+                    onChange={(e) => setBgMusicVolume(Number(e.target.value))}
+                    aria-label={lang === 'pa' ? 'ਬੈਕਗ੍ਰਾਊਂਡ ਸੰਗੀਤ ਵੌਲਿਊਮ' : 'Background music volume'}
+                    className="w-24 accent-[#C2410C] cursor-pointer"
+                  />
+                  <span className="font-mono tabular-nums text-zinc-800 w-8">
+                    {Math.round(bgMusicVolume * 100)}%
+                  </span>
+                </div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {BG_MUSIC_PRESETS.map((item) => {
+                const active = bgMusicPreset === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setBgMusicPreset(item.id)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                      active
+                        ? item.id === 'none'
+                          ? 'bg-zinc-900 text-white border-zinc-900'
+                          : 'bg-[#FFF7ED] text-[#9A3412] border-[#FDBA74] font-semibold'
+                        : 'bg-zinc-50 text-zinc-700 border-zinc-200 hover:bg-zinc-100'
+                    }`}
+                  >
+                    {lang === 'pa' ? item.labelPa : item.labelEn}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
